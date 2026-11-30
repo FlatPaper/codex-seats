@@ -1,6 +1,8 @@
 import type { AgentInfo } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
+import type { PaneState } from '../types'
+
 const PANE = {
   plugin: 'model-seats',
   component: 'Pane',
@@ -315,5 +317,156 @@ test('a throwing Agent list leaves runner log polling working', async ($, on) =>
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('0 running · 1 finished')
   expect((await ui.find({ type: 'Text', text: /^  completed$/ }))?.text).toBe('  completed')
+  await ui.unmount()
+})
+
+test('clear overlapping an Agent completion keeps the row dismissed', async ($, on) => {
+  const clock = mock.clock(on)
+  let agent = { ...AGENT }
+  let pauseClear = false
+  let release!: () => void
+  let reached!: () => void
+  const paused = new Promise<void>(resolve => { reached = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  on('agent.list', () => ({ value: [agent, { ...AGENT, id: 'finished', taskStatus: 'completed' }] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('state.set', { plugin: 'model-seats' }, async (_, e, next) => {
+    if (pauseClear && e.key !== 'now') {
+      pauseClear = false
+      reached()
+      await gate
+    }
+    return next(e)
+  })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await clock.advance(1500)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  pauseClear = true
+  const clearing = $.command.run({
+    command: 'model-seats', args: 'clear', origin: { kind: 'composer' },
+    presentation: { isFullscreen: true, columns: 80 },
+  })
+  await paused
+  try {
+    agent = { ...agent, taskStatus: 'completed' }
+    await clock.advance(1500)
+  } finally {
+    release()
+  }
+  await clearing
+  for (let tick = 0; tick < 3; tick++) {
+    expect(await ui.find({ type: 'Text', text: /Review Agent rows/ })).toBeUndefined()
+    if (tick < 2) await clock.advance(1500)
+  }
+  await ui.unmount()
+})
+
+test('a cleared or trimmed Agent returns when the same id resumes', async ($, on) => {
+  const clock = mock.clock(on)
+  let agent = { ...AGENT, taskStatus: 'completed' as AgentInfo['taskStatus'] }
+  let trimmed: AgentInfo[] = []
+  on('agent.list', () => ({ value: [agent, ...trimmed] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await clock.advance(1500)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  for (const taskStatus of ['running', 'pending', 'paused'] as const) {
+    agent = { ...agent, taskStatus: 'completed' }
+    await clock.advance(1500)
+    await $.command.run({
+      command: 'model-seats', args: 'clear', origin: { kind: 'composer' },
+      presentation: { isFullscreen: true, columns: 80 },
+    })
+    expect(await ui.find({ type: 'Text', text: /Review Agent rows/ })).toBeUndefined()
+    await clock.advance(1500)
+    expect(await ui.find({ type: 'Text', text: /Review Agent rows/ })).toBeUndefined()
+    agent = { ...agent, taskStatus }
+    await clock.advance(1500)
+    expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('1 running · 0 finished')
+    expect((await ui.find({ type: 'Text', text: /Review Agent rows/ }))?.text).toContain('●')
+  }
+  agent = { ...agent, taskStatus: 'completed' }
+  trimmed = Array.from({ length: 20 }, (_, i) => ({
+    ...AGENT, id: `trimmed-${i}`, description: `Other Agent ${i}`, taskStatus: 'completed',
+  }))
+  await clock.advance(1500)
+  expect(await ui.find({ type: 'Text', text: /Review Agent rows/ })).toBeUndefined()
+  await clock.advance(1500)
+  expect(await ui.find({ type: 'Text', text: /Review Agent rows/ })).toBeUndefined()
+  agent = { ...agent, taskStatus: 'running' }
+  await clock.advance(1500)
+  expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('1 running · 19 finished')
+  expect((await ui.find({ type: 'Text', text: /Review Agent rows/ }))?.text).toContain('●')
+  await ui.unmount()
+})
+
+test('Agent elapsed time uses startTime and clears endedAt on resume', async ($, on) => {
+  const clock = mock.clock(on)
+  let stored: PaneState | undefined
+  on('state.set', { plugin: 'model-seats', key: 'seats' }, (_, e, next) => {
+    stored = e.value.value
+    return next(e)
+  })
+  let agent = { ...AGENT, startTime: Date.now() - 120000 }
+  on('agent.list', () => ({ value: [agent] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await clock.advance(1500)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Review Agent rows/ }))?.text).toContain('2m')
+  const row = () => stored?.rows.find(seat => seat.id === 'agent:a1')
+  agent = { ...agent, taskStatus: 'completed' }
+  await clock.advance(1500)
+  const completedAt = row()?.endedAt
+  expect(completedAt).toBeDefined()
+  await clock.advance(1500)
+  expect(row()?.endedAt).toBe(completedAt)
+  agent = { ...agent, taskStatus: 'running' }
+  await clock.advance(1500)
+  expect(row()?.endedAt).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('1 running · 0 finished')
+  await ui.unmount()
+})
+
+test('unchanged idle ticks do not redraw the pane or write its state', async ($, on) => {
+  const clock = mock.clock(on)
+  let agents: AgentInfo[] = []
+  let renders = 0
+  let writes = 0
+  on('agent.list', () => ({ value: agents }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('state.get', { plugin: 'model-seats', key: 'now' }, (_, e, next) => {
+    renders++
+    return next(e)
+  })
+  on('state.set', { plugin: 'model-seats' }, (_, e, next) => {
+    writes++
+    return next(e)
+  })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.drawn()
+  const beforeEmpty = { renders, writes }
+  await clock.advance(1500)
+  await ui.drawn()
+  expect({ renders, writes }).toEqual(beforeEmpty)
+  agents = [{ ...AGENT, taskStatus: 'completed' }]
+  await clock.advance(1500)
+  expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('0 running · 1 finished')
+  const beforeFinished = { renders, writes }
+  agents = [{ ...AGENT, taskStatus: 'completed', tokenCount: 123, label: 'Finished progress changed' }]
+  await clock.advance(3000)
+  await ui.drawn()
+  expect({ renders, writes }).toEqual(beforeFinished)
+  agents = [{ ...AGENT }]
+  await clock.advance(1500)
+  const beforeRunning = renders
+  await clock.advance(1500)
+  await ui.drawn()
+  expect(renders).toBeGreaterThan(beforeRunning)
   await ui.unmount()
 })

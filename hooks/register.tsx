@@ -1,32 +1,42 @@
 import { atom, read, update } from 'claude-code'
-import type { AgentInfo, Register } from 'claude-code'
+import type { AgentInfo, Register, StateDollar } from 'claude-code'
 
-import type { RunnerSeat, Seat, SeatStatus } from '../types'
+import type { AgentSeat, PaneState, RunnerSeat, Seat, SeatStatus } from '../types'
 
 const PANE = 'model-seats'
 const TITLE = 'Model seats'
 const KEEP = 20
 const TAIL_BYTES = 4096
 
-const seats = atom({ plugin: 'model-seats', key: 'seats' } as const, [], {
-  shape: 'seats-3',
+const seats = atom({ plugin: 'model-seats', key: 'seats' } as const, { rows: [], dismissed: [] }, {
+  shape: 'seats-4',
 })
-const dismissedAgents = atom({ plugin: 'model-seats', key: 'dismissedAgents' } as const, [])
 const now = atom({ plugin: 'model-seats', key: 'now' } as const, 0)
 
-function trimSeats(all: Seat[]): { kept: Seat[]; dismissed: string[] } {
-  let excess = all.length - KEEP
-  const dismissed: string[] = []
+async function updatePane($: StateDollar, change: (state: PaneState) => PaneState): Promise<PaneState> {
+  const state = await read($, seats)
+  if (change(state) === state) return state
 
-  const kept = all.filter(seat => {
+  return update($, seats, change)
+}
+
+function trimSeats(previous: PaneState, next: PaneState, keep = KEEP): PaneState {
+  let excess = next.rows.length - keep
+  const dismissed = new Set(next.dismissed)
+  const rows = next.rows.filter(seat => {
     if (seat.status === 'running' || excess <= 0) return true
     excess--
-    if (seat.kind === 'agent') dismissed.push(seat.agentId)
+    if (seat.kind === 'agent') dismissed.add(seat.agentId)
 
     return false
   })
+  const ids = [...dismissed]
+  if (rows.length === previous.rows.length && rows.every((seat, i) => seat === previous.rows[i])
+    && ids.length === previous.dismissed.length && ids.every((id, i) => id === previous.dismissed[i])) {
+    return previous
+  }
 
-  return { kept, dismissed }
+  return { rows, dismissed: ids }
 }
 
 function words(command: string): string[] {
@@ -109,13 +119,15 @@ function ended(status: string): SeatStatus {
   return status === 'killed' ? 'stopped' : 'failed'
 }
 
-function endSeat(note: { id: string; status: string }): (all: Seat[]) => Seat[] {
-  return all =>
-    all.map(seat =>
+function endSeat(note: { id: string; status: string }): (state: PaneState) => PaneState {
+  return state => trimSeats(state, {
+    ...state,
+    rows: state.rows.map(seat =>
       seat.kind === 'seat' && seat.id === note.id && seat.status === 'running'
         ? { ...seat, status: ended(note.status), endedAt: Date.now() }
         : seat,
-    )
+    ),
+  })
 }
 
 function elapsed(ms: number): string {
@@ -151,7 +163,7 @@ export const register: Register = on => {
       description: 'Show model seats in a pane; "clear" drops finished ones',
     })
     $.clock.every(1500, async () => {
-      const list = await read($, seats)
+      const { rows: list } = await read($, seats)
       let agents: AgentInfo[] = []
       try {
         agents = await $.agent.list()
@@ -172,20 +184,21 @@ export const register: Register = on => {
         } catch {
         }
       }
-      const dismissed = new Set(await read($, dismissedAgents))
-      let dropped: string[] = []
-      await update($, seats, all => {
-        const merged = all.map(seat =>
-          seat.kind === 'seat' && changes.has(seat.id) ? { ...seat, ...changes.get(seat.id) } : seat,
+      const state = await updatePane($, all => {
+        const dismissed = new Set(all.dismissed)
+        const merged = all.rows.map(seat =>
+          seat.kind === 'seat' && seat.status === 'running' && changes.has(seat.id)
+            ? { ...seat, ...changes.get(seat.id) } : seat,
         )
         for (const agent of agents) {
-          if (dismissed.has(agent.id)) continue
+          const status: SeatStatus = agent.taskStatus === 'killed' ? 'stopped'
+            : agent.taskStatus === 'completed' || agent.taskStatus === 'failed' ? agent.taskStatus : 'running'
+          if (status === 'running') dismissed.delete(agent.id)
+          else if (dismissed.has(agent.id)) continue
           const id = `agent:${agent.id}`
           const index = merged.findIndex(seat => seat.id === id)
           const previous = merged[index]
-          const status: SeatStatus = agent.taskStatus === 'killed' ? 'stopped'
-            : agent.taskStatus === 'completed' || agent.taskStatus === 'failed' ? agent.taskStatus : 'running'
-          const seat: Seat = {
+          const seat: AgentSeat = {
             kind: 'agent',
             id,
             agentId: agent.id,
@@ -195,20 +208,20 @@ export const register: Register = on => {
             model: agent.model,
             effort: agent.effort === undefined ? undefined : String(agent.effort),
             status,
-            startedAt: previous?.startedAt ?? Date.now(),
-            endedAt: previous?.endedAt ?? (status === 'running' ? undefined : Date.now()),
+            startedAt: agent.startTime ?? previous?.startedAt ?? Date.now(),
+            endedAt: status === 'running' ? undefined : previous?.endedAt ?? Date.now(),
           }
+          if (previous?.kind === 'agent' && previous.subagentType === seat.subagentType
+            && previous.task === seat.task && previous.model === seat.model && previous.effort === seat.effort
+            && previous.status === seat.status && previous.startedAt === seat.startedAt
+            && previous.endedAt === seat.endedAt && (status !== 'running' || previous.last === seat.last)) continue
           if (index < 0) merged.push(seat)
           else merged[index] = seat
         }
 
-        const trimmed = trimSeats(merged)
-        dropped = trimmed.dismissed
-
-        return trimmed.kept
+        return trimSeats(all, { rows: merged, dismissed: [...dismissed] })
       })
-      await update($, dismissedAgents, ids => [...new Set([...ids, ...dropped])])
-      await update($, now, () => Date.now())
+      if (state.rows.some(seat => seat.status === 'running')) await update($, now, () => Date.now())
     })
 
     return next(e)
@@ -216,10 +229,7 @@ export const register: Register = on => {
 
   on('command.run', { command: 'model-seats' }, async ($, e) => {
     if (e.args.trim() === 'clear') {
-      const finished = (await read($, seats))
-        .flatMap(seat => seat.kind === 'agent' && seat.status !== 'running' ? [seat.agentId] : [])
-      await update($, dismissedAgents, ids => [...new Set([...ids, ...finished])])
-      await update($, seats, all => all.filter(seat => seat.status === 'running'))
+      await updatePane($, state => trimSeats(state, state, 0))
 
       return { text: 'Cleared finished model seats.' }
     }
@@ -240,14 +250,10 @@ export const register: Register = on => {
       status: 'running',
       last: 'starting…',
     }
-    let dropped: string[] = []
-    await update($, seats, all => {
-      const trimmed = trimSeats([...all.filter(one => one.id !== id), seat])
-      dropped = trimmed.dismissed
-
-      return trimmed.kept
-    })
-    await update($, dismissedAgents, ids => [...new Set([...ids, ...dropped])])
+    await updatePane($, state => trimSeats(state, {
+      ...state,
+      rows: [...state.rows.filter(one => one.id !== id), seat],
+    }))
     await update($, now, () => Date.now())
     void $.ui.open({ id: PANE, title: TITLE })
 
@@ -255,11 +261,7 @@ export const register: Register = on => {
     const isBackground = Boolean((ran.result as { backgroundTaskId?: string } | null | undefined)?.backgroundTaskId)
     if (ran.deny !== undefined || ran.isError === true || !isBackground) {
       const status: SeatStatus = ran.deny !== undefined || ran.isError === true ? 'failed' : 'completed'
-      await update($, seats, all =>
-        all.map(one =>
-          one.id === id && one.status === 'running' ? { ...one, status, endedAt: Date.now() } : one,
-        ),
-      )
+      await updatePane($, endSeat({ id, status }))
     }
 
     return ran
@@ -271,7 +273,7 @@ export const register: Register = on => {
       .map(block => (block.type === 'text' ? block.text : ''))
       .join('\n')
     const note = notified(text)
-    if (note !== undefined) await update($, seats, endSeat(note))
+    if (note !== undefined) await updatePane($, endSeat(note))
 
     return stored
   }).catch(($, e, next) => next(e))
@@ -279,14 +281,14 @@ export const register: Register = on => {
   // A plugin above can pass session.append on past this mod, so notices are read here too.
   on('prompt.submit', async ($, e, next) => {
     const note = notified(e.text)
-    if (note !== undefined) await update($, seats, endSeat(note))
+    if (note !== undefined) await updatePane($, endSeat(note))
 
     return next(e)
   }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
-    const list = await read($, seats)
+    const { rows: list } = await read($, seats)
     const at = (await read($, now)) || Date.now()
     const width = Math.max(10, e.props.bodyColumns)
     const room = Math.max(1, Math.floor(((e.viewport?.rows ?? 24) - 2) / 3))
