@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { constants } from "node:os";
 import { PROVIDERS } from "./providers/index.mjs";
@@ -79,10 +79,23 @@ function prepare(req) {
   return { ...req, combinedPromptFile, logFile: `${stem}.seat.log` };
 }
 
+/** @param {string} path @param {string} line */
+function appendLifecycleLine(path, line) {
+  const log = openSync(path, "a+");
+  try {
+    const size = fstatSync(log).size;
+    const lastByte = Buffer.alloc(1);
+    if (size > 0) readSync(log, lastByte, 0, 1, size - 1);
+    appendFileSync(log, `${size > 0 && lastByte[0] !== 10 ? "\n" : ""}${line}\n`);
+  } finally {
+    closeSync(log);
+  }
+}
+
 async function main() {
   const req = prepare(parse(process.argv.slice(2)));
   console.error(`seat progress log: ${req.logFile}`);
-  appendFileSync(req.logFile, `[seat] start provider=${req.provider} model=${req.model} effort=${req.effort} mode=${req.mode}\n`);
+  appendLifecycleLine(req.logFile, `[seat] start provider=${req.provider} model=${req.model} effort=${req.effort} mode=${req.mode}`);
   /** @type {Launch | undefined} */
   let launch;
   let code = 1;
@@ -119,7 +132,7 @@ async function main() {
     code = 1;
     console.error(`error: ${error instanceof Error ? error.message : String(error)}`);
   } finally {
-    appendFileSync(req.logFile, `[seat] end status=${code === 0 ? "completed" : "failed"} exit=${code}\n`);
+    appendLifecycleLine(req.logFile, `[seat] end status=${code === 0 ? "completed" : "failed"} exit=${code}`);
     launch?.cleanup?.();
   }
   process.exitCode = code;

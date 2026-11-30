@@ -11,7 +11,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const script = join(root, "skills/seat/scripts/seat-run.mjs");
 const usage = "Usage: seat-run.mjs <provider> <cwd> <model|default> <effort> <prompt-file> [read-only] [--agent <path>] (providers: codex)\n";
 
-function fixture(t, { versions = ["1.0.2", "1.0.10", "1.0.9"], exitCode = 0, promptName = "brief draft.md" } = {}) {
+function fixture(t, { versions = ["1.0.2", "1.0.10", "1.0.9"], exitCode = 0, promptName = "brief draft.md", stderr = "companion progress\n" } = {}) {
   const home = mkdtempSync(join(tmpdir(), "model-seats-run-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const cwd = join(home, "project.with spaces");
@@ -23,12 +23,12 @@ function fixture(t, { versions = ["1.0.2", "1.0.10", "1.0.9"], exitCode = 0, pro
     const companion = join(home, ".claude/plugins/cache/openai-codex/codex", version, "scripts/codex-companion.mjs");
     mkdirSync(dirname(companion), { recursive: true });
     writeFileSync(companion, `
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 const input = readFileSync(0, "utf8");
 const argv = process.argv.slice(2);
 const promptContents = readFileSync(argv[argv.indexOf("--prompt-file") + 1], "utf8");
 console.log(JSON.stringify({ version: ${JSON.stringify(version)}, argv, stdinEOF: true, input, promptContents }));
-console.error("companion progress");
+writeFileSync(2, ${JSON.stringify(stderr)});
 process.exit(${exitCode});
 `);
   }
@@ -242,6 +242,23 @@ test("stdout contains only companion output and progress appends to the log", (t
     version: "1.0.10", argv: [...f.expected, "--model", "gpt-5.4", "--write"], stdinEOF: true, input: "", promptContents: "Inspect the project.\n",
   }) + "\n");
   assert.equal(result.stderr, `seat progress log: ${f.log}\n`);
+  assert.equal(readFileSync(f.log, "utf8"), "earlier progress\n[seat] start provider=codex model=gpt-5.4 effort=high mode=write\ncompanion progress\n[seat] end status=completed exit=0\n");
+});
+
+test("unterminated stderr leaves the end marker on its own line in the pane tail", (t) => {
+  const f = fixture(t, { stderr: "partial progress".repeat(400) });
+  const result = f.run();
+  assert.equal(result.status, 0, result.stderr);
+  const log = readFileSync(f.log);
+  assert.deepEqual(log.toString("utf8").split("\n").slice(-2), ["[seat] end status=completed exit=0", ""]);
+  assert.match(log.subarray(-4096).toString("utf8"), /^\[seat\] end status=(completed|failed) exit=\d+$/gm);
+});
+
+test("an unterminated existing log leaves the start marker on its own line", (t) => {
+  const f = fixture(t);
+  writeFileSync(f.log, "earlier progress");
+  const result = f.run();
+  assert.equal(result.status, 0, result.stderr);
   assert.equal(readFileSync(f.log, "utf8"), "earlier progress\n[seat] start provider=codex model=gpt-5.4 effort=high mode=write\ncompanion progress\n[seat] end status=completed exit=0\n");
 });
 
