@@ -1,22 +1,36 @@
 export type SeatStatus = 'running' | 'completed' | 'failed' | 'interrupted' | 'stopped'
 
-export type Seat = {
+type Common = {
   id: string
   task: string
-  provider: string
-  model: string
-  effort: string
-  isReadOnly: boolean
-  agent?: string
-  log: string
+  model?: string
+  effort?: string
   startedAt: number
   endedAt?: number
   status: SeatStatus
   last: string
 }
 
+export type RunnerSeat = Common & {
+  kind: 'seat'
+  provider: string
+  model: string
+  effort: string
+  isReadOnly: boolean
+  agent?: string
+  log: string
+}
+
+export type AgentSeat = Common & {
+  kind: 'agent'
+  agentId: string
+  subagentType: string
+}
+
+export type Seat = RunnerSeat | AgentSeat
+
 declare module 'claude-code' {
   interface PluginState {
-    'model-seats': { seats: Shaped<Seat[]>; now: number }
+    'model-seats': { seats: Shaped<Seat[]>; dismissedAgents: string[]; now: number }
   }
 }

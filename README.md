@@ -2,6 +2,8 @@
 
 A Claude Code plugin that runs models as subagent seats and shows them in a side pane. A model seat is a run of this plugin's `skills/seat/scripts/seat-run.mjs`. The pane lists each seat with its task, provider, model, effort, read-only or write, agent, elapsed time, status, and the latest line of its log.
 
+The pane also lists Claude Code `Agent` subagents, read from Claude Code's agent list. It shows their model, effort, type, progress, and status.
+
 The pane opens by itself when a seat starts. It keeps the last 20 seats.
 
 ## Install

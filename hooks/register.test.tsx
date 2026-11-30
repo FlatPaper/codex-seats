@@ -1,3 +1,4 @@
+import type { AgentInfo } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
 const PANE = {
@@ -136,5 +137,183 @@ test('a provider word before the colon is stripped from the seat task', async ($
   expect(review).not.toContain('Codex:')
   expect(trace).toContain('trace')
   expect(trace).not.toContain('Gemini:')
+  await ui.unmount()
+})
+
+const AGENT: AgentInfo = {
+  id: 'a1',
+  description: 'Review Agent rows',
+  type: 'Explore',
+  kind: 'local_agent',
+  status: 'running',
+  taskStatus: 'running',
+  label: 'Checking lifecycle handling',
+  startTime: 0,
+  cwd: '/repo',
+  model: 'sonnet',
+  effort: 'high',
+  tokenCount: 0,
+  tokenSamples: [],
+  hasRow: true,
+}
+
+test('polling keeps a running seat and removes the oldest finished Agent rows', async ($, on) => {
+  const clock = mock.clock(on)
+  const agents = Array.from({ length: 25 }, (_, i) => ({
+    ...AGENT,
+    id: `a${i}`,
+    description: `Finished Agent ${i}`,
+    taskStatus: 'completed' as const,
+  }))
+  on('agent.list', () => ({ value: agents }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1' } }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: COMMAND, description: 'Live runner', run_in_background: true })
+  await clock.advance(1500)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal', viewport: { columns: 80, rows: 100 } })
+  expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('1 running · 19 finished')
+  expect(await ui.find({ type: 'Text', text: /Live runner/ })).toBeDefined()
+  for (let i = 0; i < 25; i++) {
+    const row = await ui.find({ type: 'Text', text: new RegExp(`Finished Agent ${i}\\b`) })
+    if (i < 6) expect(row).toBeUndefined()
+    else expect(row).toBeDefined()
+  }
+  const rows: string[][] = []
+  for (let tick = 0; tick < 2; tick++) {
+    await clock.advance(1500)
+    const visible = await ui.findAll({ type: 'Text', text: /^✓ Finished Agent \d+ / })
+    expect(visible).toHaveLength(19)
+    rows.push(visible.map(row => row.text))
+    expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('1 running · 19 finished')
+    expect(await ui.find({ type: 'Text', text: /Live runner/ })).toBeDefined()
+  }
+  expect(rows[1]).toEqual(rows[0])
+  await $.tool.call({ tool: 'Bash', command: COMMAND, description: 'New runner', run_in_background: true })
+  expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('2 running · 18 finished')
+  expect(await ui.find({ type: 'Text', text: /Live runner/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /New runner/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Finished Agent 6\b/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Finished Agent 7\b/ })).toBeDefined()
+  await clock.advance(1500)
+  expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('2 running · 18 finished')
+  expect(await ui.find({ type: 'Text', text: /Finished Agent 6\b/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Finished Agent 7\b/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('starting seats and polling retain more than twenty running rows', async ($, on) => {
+  const clock = mock.clock(on)
+  on('agent.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1' } }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  for (let i = 0; i < 21; i++) {
+    await $.tool.call({ tool: 'Bash', command: COMMAND, description: `Live runner ${i}`, run_in_background: true })
+  }
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal', viewport: { columns: 80, rows: 100 } })
+  for (let tick = 0; tick < 2; tick++) {
+    expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('21 running · 0 finished')
+    for (let i = 0; i < 21; i++) {
+      expect(await ui.find({ type: 'Text', text: new RegExp(`Live runner ${i}\\b`) })).toBeDefined()
+    }
+    if (tick === 0) await clock.advance(1500)
+  }
+  await ui.unmount()
+})
+
+for (const taskStatus of ['pending', 'running', 'paused', 'completed', 'failed', 'killed'] as const) {
+  test(`the pane polls Agent progress and transitions to ${taskStatus}`, async ($, on) => {
+    const clock = mock.clock(on)
+    let agent = { ...AGENT }
+    on('agent.list', () => ({ value: [agent] }))
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('command.register', (_, e) => ({ value: { command: e.name } }))
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    await clock.advance(1500)
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect((await ui.find({ type: 'Text', text: /claude\/sonnet/ }))?.text).toBe(
+      '  claude/sonnet · high · Explore',
+    )
+    expect((await ui.find({ type: 'Text', text: /Review Agent rows/ }))?.text).toContain('Review Agent rows')
+    expect((await ui.find({ type: 'Text', text: /^  Checking lifecycle handling$/ }))?.text).toBe(
+      '  Checking lifecycle handling',
+    )
+    agent = { ...agent, taskStatus, label: 'Latest Agent summary' }
+    await clock.advance(1500)
+    const running = ['pending', 'running', 'paused'].includes(taskStatus)
+    expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe(
+      running ? '1 running · 0 finished' : '0 running · 1 finished',
+    )
+    const status = taskStatus === 'killed' ? 'stopped' : taskStatus
+    expect((await ui.find({ type: 'Text', text: new RegExp(`^  ${running ? 'Latest Agent summary' : status}$`) }))?.text).toBe(
+      `  ${running ? 'Latest Agent summary' : status}`,
+    )
+    if (taskStatus === 'killed') expect(await ui.find({ type: 'Text', text: '■' })).toBeDefined()
+    await ui.unmount()
+  })
+}
+
+for (const effort of [undefined, 0] as const) {
+  test(`an Agent without a model displays effort ${effort}`, async ($, on) => {
+    const clock = mock.clock(on)
+    on('agent.list', () => ({ value: [{ ...AGENT, model: undefined, effort }] }))
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('command.register', (_, e) => ({ value: { command: e.name } }))
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    await clock.advance(1500)
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect((await ui.find({ type: 'Text', text: /  claude/ }))?.text).toBe(
+      effort === undefined ? '  claude · Explore' : '  claude · 0 · Explore',
+    )
+    await ui.unmount()
+  })
+}
+
+test('clear removes finished Agent and runner rows without restoring cleared Agents', async ($, on) => {
+  const clock = mock.clock(on)
+  on('agent.list', () => ({ value: [{ ...AGENT, taskStatus: 'completed' }, { ...AGENT, id: 'a2', description: 'Live Agent' }] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false } }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: COMMAND, description: 'Completed runner' })
+  await clock.advance(1500)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('1 running · 2 finished')
+  await $.command.run({
+    command: 'model-seats',
+    args: 'clear',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: true, columns: 80 },
+  })
+  await clock.advance(1500)
+  expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('1 running · 0 finished')
+  expect(await ui.find({ type: 'Text', text: /Review Agent rows|Completed runner/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Live Agent/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a throwing Agent list leaves runner log polling working', async ($, on) => {
+  const clock = mock.clock(on)
+  on('agent.list', () => { throw new Error('Agent list unavailable') })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1' } }))
+  const log = '[seat] end status=completed exit=0\n'
+  on('fs.stat', () => ({ value: { kind: 'file', size: log.length, mtimeMs: 0, isLink: false } }))
+  on('fs.read', () => ({ value: log }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: COMMAND, run_in_background: true })
+  await clock.advance(1500)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('0 running · 1 finished')
+  expect((await ui.find({ type: 'Text', text: /^  completed$/ }))?.text).toBe('  completed')
   await ui.unmount()
 })

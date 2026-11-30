@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { AgentInfo, Register } from 'claude-code'
 
-import type { Seat, SeatStatus } from '../types'
+import type { RunnerSeat, Seat, SeatStatus } from '../types'
 
 const PANE = 'model-seats'
 const TITLE = 'Model seats'
@@ -9,9 +9,25 @@ const KEEP = 20
 const TAIL_BYTES = 4096
 
 const seats = atom({ plugin: 'model-seats', key: 'seats' } as const, [], {
-  shape: 'seats-2',
+  shape: 'seats-3',
 })
+const dismissedAgents = atom({ plugin: 'model-seats', key: 'dismissedAgents' } as const, [])
 const now = atom({ plugin: 'model-seats', key: 'now' } as const, 0)
+
+function trimSeats(all: Seat[]): { kept: Seat[]; dismissed: string[] } {
+  let excess = all.length - KEEP
+  const dismissed: string[] = []
+
+  const kept = all.filter(seat => {
+    if (seat.status === 'running' || excess <= 0) return true
+    excess--
+    if (seat.kind === 'agent') dismissed.push(seat.agentId)
+
+    return false
+  })
+
+  return { kept, dismissed }
+}
 
 function words(command: string): string[] {
   const out: string[] = []
@@ -46,7 +62,7 @@ function logPath(prompt: string): string {
   return (dot > slash ? prompt.slice(0, dot) : prompt) + '.seat.log'
 }
 
-export function parseSeat(command: string): Omit<Seat, 'id' | 'task' | 'startedAt' | 'status' | 'last'> | undefined {
+export function parseSeat(command: string): Omit<RunnerSeat, 'id' | 'task' | 'startedAt' | 'status' | 'last'> | undefined {
   const argv = words(command)
   const at = argv.findIndex(word => word.endsWith('seat-run.mjs'))
   if (at < 0) return undefined
@@ -60,6 +76,7 @@ export function parseSeat(command: string): Omit<Seat, 'id' | 'task' | 'startedA
   }
 
   return {
+    kind: 'seat',
     provider,
     model,
     effort,
@@ -95,7 +112,7 @@ function ended(status: string): SeatStatus {
 function endSeat(note: { id: string; status: string }): (all: Seat[]) => Seat[] {
   return all =>
     all.map(seat =>
-      seat.id === note.id && seat.status === 'running'
+      seat.kind === 'seat' && seat.id === note.id && seat.status === 'running'
         ? { ...seat, status: ended(note.status), endedAt: Date.now() }
         : seat,
     )
@@ -135,9 +152,13 @@ export const register: Register = on => {
     })
     $.clock.every(1500, async () => {
       const list = await read($, seats)
-      const live = list.filter(seat => seat.status === 'running')
-      if (live.length === 0) return
-      const changes = new Map<string, Partial<Seat>>()
+      let agents: AgentInfo[] = []
+      try {
+        agents = await $.agent.list()
+      } catch {
+      }
+      const live = list.filter((seat): seat is RunnerSeat => seat.kind === 'seat' && seat.status === 'running')
+      const changes = new Map<string, Partial<RunnerSeat>>()
       for (const seat of live) {
         try {
           const { size } = await $.fs.stat(seat.log)
@@ -151,11 +172,42 @@ export const register: Register = on => {
         } catch {
         }
       }
-      if (changes.size > 0) {
-        await update($, seats, all =>
-          all.map(seat => (changes.has(seat.id) ? { ...seat, ...changes.get(seat.id) } : seat)),
+      const dismissed = new Set(await read($, dismissedAgents))
+      let dropped: string[] = []
+      await update($, seats, all => {
+        const merged = all.map(seat =>
+          seat.kind === 'seat' && changes.has(seat.id) ? { ...seat, ...changes.get(seat.id) } : seat,
         )
-      }
+        for (const agent of agents) {
+          if (dismissed.has(agent.id)) continue
+          const id = `agent:${agent.id}`
+          const index = merged.findIndex(seat => seat.id === id)
+          const previous = merged[index]
+          const status: SeatStatus = agent.taskStatus === 'killed' ? 'stopped'
+            : agent.taskStatus === 'completed' || agent.taskStatus === 'failed' ? agent.taskStatus : 'running'
+          const seat: Seat = {
+            kind: 'agent',
+            id,
+            agentId: agent.id,
+            subagentType: agent.type,
+            task: agent.description,
+            last: agent.label,
+            model: agent.model,
+            effort: agent.effort === undefined ? undefined : String(agent.effort),
+            status,
+            startedAt: previous?.startedAt ?? Date.now(),
+            endedAt: previous?.endedAt ?? (status === 'running' ? undefined : Date.now()),
+          }
+          if (index < 0) merged.push(seat)
+          else merged[index] = seat
+        }
+
+        const trimmed = trimSeats(merged)
+        dropped = trimmed.dismissed
+
+        return trimmed.kept
+      })
+      await update($, dismissedAgents, ids => [...new Set([...ids, ...dropped])])
       await update($, now, () => Date.now())
     })
 
@@ -164,6 +216,9 @@ export const register: Register = on => {
 
   on('command.run', { command: 'model-seats' }, async ($, e) => {
     if (e.args.trim() === 'clear') {
+      const finished = (await read($, seats))
+        .flatMap(seat => seat.kind === 'agent' && seat.status !== 'running' ? [seat.agentId] : [])
+      await update($, dismissedAgents, ids => [...new Set([...ids, ...finished])])
       await update($, seats, all => all.filter(seat => seat.status === 'running'))
 
       return { text: 'Cleared finished model seats.' }
@@ -185,7 +240,14 @@ export const register: Register = on => {
       status: 'running',
       last: 'starting…',
     }
-    await update($, seats, all => [...all.filter(one => one.id !== id), seat].slice(-KEEP))
+    let dropped: string[] = []
+    await update($, seats, all => {
+      const trimmed = trimSeats([...all.filter(one => one.id !== id), seat])
+      dropped = trimmed.dismissed
+
+      return trimmed.kept
+    })
+    await update($, dismissedAgents, ids => [...new Set([...ids, ...dropped])])
     await update($, now, () => Date.now())
     void $.ui.open({ id: PANE, title: TITLE })
 
@@ -242,8 +304,12 @@ export const register: Register = on => {
           .map(seat => {
             const isLive = seat.status === 'running'
             const took = elapsed((seat.endedAt ?? at) - seat.startedAt)
-            const model = seat.model === 'default' ? `${seat.provider} default` : `${seat.provider}/${seat.model}`
-            const tags = [model, seat.effort, seat.isReadOnly ? 'read-only' : 'write', seat.agent]
+            const model = seat.kind === 'agent'
+              ? (seat.model ? `claude/${seat.model}` : 'claude')
+              : seat.model === 'default' ? `${seat.provider} default` : `${seat.provider}/${seat.model}`
+            const tags = (seat.kind === 'agent'
+              ? [model, seat.effort, seat.subagentType]
+              : [model, seat.effort, seat.isReadOnly ? 'read-only' : 'write', seat.agent])
               .filter(Boolean)
               .join(' · ')
 
