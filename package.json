@@ -1,0 +1,13 @@
+{
+  "name": "model-seats",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "typecheck": "tsc --noEmit -p .",
+    "lint": "shellcheck skills/seat/scripts/*.sh"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.0.0"
+  }
+}

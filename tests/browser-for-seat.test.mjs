@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const script = join(root, "skills/codex-seat/scripts/browser-for-seat.sh");
+const script = join(root, "skills/seat/scripts/browser-for-seat.sh");
 const fixtures = new Map();
 function chromeAvailable() {
   const candidates = process.env.CHROME !== undefined ? [process.env.CHROME] : [

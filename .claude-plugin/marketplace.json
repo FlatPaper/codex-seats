@@ -1,5 +1,5 @@
 {
-  "name": "codex-seats",
+  "name": "model-seats",
   "owner": { "name": "FlatPaper" },
-  "plugins": [{ "name": "codex-seats", "source": "./" }]
+  "plugins": [{ "name": "model-seats", "source": "./" }]
 }

@@ -5,19 +5,20 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { setTimeout as pause } from "node:timers/promises";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const script = join(root, "skills/codex-seat/scripts/codex-run.sh");
-const usage = "Usage: codex-run.sh <cwd> <model|default> <effort> <prompt-file> [read-only] [--agent <path>]\n";
+const script = join(root, "skills/seat/scripts/seat-run.mjs");
+const usage = "Usage: seat-run.mjs <provider> <cwd> <model|default> <effort> <prompt-file> [read-only] [--agent <path>] (providers: codex)\n";
 
 function fixture(t, { versions = ["1.0.2", "1.0.10", "1.0.9"], exitCode = 0, promptName = "brief draft.md" } = {}) {
-  const home = mkdtempSync(join(tmpdir(), "codex-seats-run-"));
+  const home = mkdtempSync(join(tmpdir(), "model-seats-run-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const cwd = join(home, "project.with spaces");
   mkdirSync(cwd);
   const prompt = join(cwd, promptName);
   writeFileSync(prompt, "Inspect the project.\n");
-  const log = join(cwd, promptName.replace(/\.[^.]*$/, "") + ".codex.log");
+  const log = join(cwd, promptName.replace(/\.[^.]*$/, "") + ".seat.log");
   for (const version of versions) {
     const companion = join(home, ".claude/plugins/cache/openai-codex/codex", version, "scripts/codex-companion.mjs");
     mkdirSync(dirname(companion), { recursive: true });
@@ -36,7 +37,7 @@ process.exit(${exitCode});
   writeFileSync(join(home, ".claude-plugin/plugin.json"), "{}");
   mkdirSync(dirname(agent));
   writeFileSync(agent, "---\r\nname: reviewer\r\ndescription: Review a project.\r\n---\r\n\r\n# Reviewer\r\nRead ${CLAUDE_PLUGIN_ROOT}/instructions.md.\r\n");
-  const args = [cwd, "gpt-5.4", "high", prompt];
+  const args = ["codex", cwd, "gpt-5.4", "high", prompt];
   const options = { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 5000 };
   delete options.env.CLAUDE_PLUGIN_ROOT;
   const run = (argv = args) => {
@@ -55,6 +56,14 @@ test("picks version 1.0.10 over 1.0.9 and 1.0.2", (t) => {
   assert.equal(result.status, 0);
   assert.equal(JSON.parse(result.stdout).version, "1.0.10");
 });
+
+for (const provider of ["gemini", "toString", "__proto__", ""]) {
+  test(`unknown provider ${JSON.stringify(provider)} exits 2 and lists codex`, (t) => {
+    const f = fixture(t);
+    const result = f.run([provider, ...f.args.slice(1)]);
+    assert.deepEqual([result.status, result.stdout, result.stderr], [2, "", usage]);
+  });
+}
 
 test("write mode passes the exact argv", (t) => {
   const f = fixture(t);
@@ -95,7 +104,7 @@ test("--agent sends the resolved agent body and verbatim brief through a combine
   assert.ok(promptContents.endsWith(`\n---\n${brief}`));
   assert.equal(readFileSync(combined, "utf8"), promptContents);
   assert.equal(readFileSync(f.prompt, "utf8"), brief);
-  assert.equal(result.stderr, `codex progress log: ${f.log}\n`);
+  assert.equal(result.stderr, `seat progress log: ${f.log}\n`);
   writeFileSync(combined, "stale combined prompt");
   const rerun = f.run([...f.args, "--agent", f.agent]);
   assert.equal(rerun.status, 0, rerun.stderr);
@@ -164,7 +173,7 @@ test("--agent resolves a relative path against the caller, not the seat cwd", (t
 
 test("--agent resolves an extensionless relative brief beside its combined prompt", (t) => {
   const f = fixture(t, { promptName: "brief" });
-  const result = spawnSync(script, [f.cwd, "default", "high", "brief", "--agent", f.agent],
+  const result = spawnSync(script, ["codex", f.cwd, "default", "high", "brief", "--agent", f.agent],
     { ...f.options, cwd: f.cwd });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
@@ -205,7 +214,7 @@ for (const extra of [["--agent"], ["read-only", "read-only"], ["--agent", "agent
 test("cwd validation precedes optional argument validation", (t) => {
   const f = fixture(t);
   const missing = join(f.home, "missing project");
-  const result = f.run([missing, ...f.args.slice(1), "--agent", "../agent"]);
+  const result = f.run(["codex", missing, ...f.args.slice(2), "--agent", "../agent"]);
   assert.deepEqual([result.status, result.stdout, result.stderr], [2, "", `error: cwd not found: ${missing}\n`]);
 });
 
@@ -214,11 +223,12 @@ test("read-only mode passes the exact argv without --write", (t) => {
   const result = f.run([...f.args, "read-only"]);
   assert.equal(result.status, 0);
   assert.deepEqual(JSON.parse(result.stdout).argv, [...f.expected, "--model", "gpt-5.4"]);
+  assert.match(readFileSync(f.log, "utf8"), /^\[seat\] start provider=codex model=gpt-5.4 effort=high mode=read-only\n/);
 });
 
 test("default model passes the exact argv without --model", (t) => {
   const f = fixture(t);
-  const result = f.run([f.cwd, "default", "high", f.prompt]);
+  const result = f.run(["codex", f.cwd, "default", "high", f.prompt]);
   assert.equal(result.status, 0);
   assert.deepEqual(JSON.parse(result.stdout).argv, [...f.expected, "--write"]);
 });
@@ -231,16 +241,16 @@ test("stdout contains only companion output and progress appends to the log", (t
   assert.equal(result.stdout, JSON.stringify({
     version: "1.0.10", argv: [...f.expected, "--model", "gpt-5.4", "--write"], stdinEOF: true, input: "", promptContents: "Inspect the project.\n",
   }) + "\n");
-  assert.equal(result.stderr, `codex progress log: ${f.log}\n`);
-  assert.equal(readFileSync(f.log, "utf8"), "earlier progress\ncompanion progress\n");
+  assert.equal(result.stderr, `seat progress log: ${f.log}\n`);
+  assert.equal(readFileSync(f.log, "utf8"), "earlier progress\n[seat] start provider=codex model=gpt-5.4 effort=high mode=write\ncompanion progress\n[seat] end status=completed exit=0\n");
 });
 
-test("extensionless prompt in a dotted directory gets a .codex.log suffix", (t) => {
+test("extensionless prompt in a dotted directory gets a .seat.log suffix", (t) => {
   const f = fixture(t, { promptName: "brief" });
   const result = f.run();
   assert.equal(result.status, 0);
-  assert.equal(result.stderr, `codex progress log: ${f.log}\n`);
-  assert.equal(readFileSync(f.log, "utf8"), "companion progress\n");
+  assert.equal(result.stderr, `seat progress log: ${f.log}\n`);
+  assert.equal(readFileSync(f.log, "utf8"), "[seat] start provider=codex model=gpt-5.4 effort=high mode=write\ncompanion progress\n[seat] end status=completed exit=0\n");
 });
 
 test("regression: an unclosed stdin pipe still gives the companion immediate EOF", { timeout: 10000 }, async (t) => {
@@ -268,15 +278,16 @@ test("regression: an unclosed stdin pipe still gives the companion immediate EOF
 test("companion exit code passes through", (t) => {
   const f = fixture(t, { exitCode: 37 });
   assert.equal(f.run().status, 37);
+  assert.match(readFileSync(f.log, "utf8"), /\[seat\] end status=failed exit=37\n$/);
 });
 
-test("three arguments produce a one-line usage error and exit 2", (t) => {
+test("four arguments produce a one-line usage error and exit 2", (t) => {
   const f = fixture(t);
-  const result = f.run(f.args.slice(0, 3));
+  const result = f.run(f.args.slice(0, 4));
   assert.deepEqual([result.status, result.stdout, result.stderr], [2, "", usage]);
 });
 
-test("a bad fifth argument produces a one-line usage error and exit 2", (t) => {
+test("a bad sixth argument produces a one-line usage error and exit 2", (t) => {
   const f = fixture(t);
   const result = f.run([...f.args, "--background"]);
   assert.deepEqual([result.status, result.stdout, result.stderr], [2, "", usage]);
@@ -285,7 +296,7 @@ test("a bad fifth argument produces a one-line usage error and exit 2", (t) => {
 test("a nonexistent cwd names the path, exits 2, and never runs the companion", (t) => {
   const f = fixture(t);
   const missing = join(f.home, "missing project");
-  const result = f.run([missing, "gpt-5.4", "high", f.prompt]);
+  const result = f.run(["codex", missing, "gpt-5.4", "high", f.prompt]);
   assert.deepEqual([result.status, result.stdout, result.stderr], [2, "", `error: cwd not found: ${missing}\n`]);
 });
 
@@ -293,7 +304,53 @@ test("a missing companion names the path pattern and exits 1", (t) => {
   const f = fixture(t, { versions: [] });
   const result = f.run();
   assert.deepEqual([result.status, result.stdout, result.stderr], [1, "",
-    `error: no companion found at ${f.home}/.claude/plugins/cache/openai-codex/codex/*/scripts/codex-companion.mjs\n`]);
+    `seat progress log: ${f.log}\nerror: no companion found at ${f.home}/.claude/plugins/cache/openai-codex/codex/*/scripts/codex-companion.mjs\n`]);
+  assert.match(readFileSync(f.log, "utf8"), /\[seat\] end status=failed exit=1\n$/);
+});
+
+test("a companion spawn error logs a failed end marker", (t) => {
+  const f = fixture(t);
+  const result = spawnSync(process.execPath, [script, ...f.args], {
+    ...f.options, env: { ...f.options.env, PATH: "" },
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /spawn node ENOENT/);
+  assert.match(readFileSync(f.log, "utf8"), /\[seat\] end status=failed exit=1\n$/);
+});
+
+test("SIGTERM reaches the companion and records its exit", { timeout: 10000 }, async (t) => {
+  const f = fixture(t, { versions: ["1.0.10"] });
+  const companion = join(f.home, ".claude/plugins/cache/openai-codex/codex/1.0.10/scripts/codex-companion.mjs");
+  const ready = join(f.home, "ready");
+  writeFileSync(companion, `
+import { writeFileSync } from "node:fs";
+process.on("SIGTERM", () => process.exit(42));
+setInterval(() => {}, 1000);
+writeFileSync(${JSON.stringify(ready)}, String(process.pid));
+`);
+  const child = spawn(script, f.args, { ...f.options, timeout: undefined });
+  t.after(() => child.kill("SIGKILL"));
+  let didClose = false;
+  const closed = new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", code => { didClose = true; resolve(code); });
+  });
+  for (let tries = 0; ; tries++) {
+    try { readFileSync(ready); break; }
+    catch {
+      assert.ok(tries < 300, "companion did not start");
+      await pause(10);
+    }
+  }
+  const companionPid = Number(readFileSync(ready, "utf8"));
+  t.after(() => {
+    try { if (!didClose) process.kill(companionPid, "SIGKILL"); }
+    catch {}
+  });
+  child.kill("SIGTERM");
+  assert.equal(await closed, 42);
+  assert.match(readFileSync(f.log, "utf8"), /\[seat\] end status=failed exit=42\n$/);
 });
 
 test("a relative prompt path resolves against the caller's directory, not the cwd argument", (t) => {
@@ -302,12 +359,12 @@ test("a relative prompt path resolves against the caller's directory, not the cw
   const caller = realpathSync(join(f.home, "caller dir"));
   const prompt = join(caller, "relative brief.md");
   writeFileSync(prompt, "Inspect the project.\n");
-  const log = join(caller, "relative brief.codex.log");
-  const result = spawnSync(script, [f.cwd, "gpt-5.4", "high", "relative brief.md"], { ...f.options, cwd: caller });
+  const log = join(caller, "relative brief.seat.log");
+  const result = spawnSync(script, ["codex", f.cwd, "gpt-5.4", "high", "relative brief.md"], { ...f.options, cwd: caller });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout).argv,
     ["task", "--cwd", f.cwd, "--effort", "high", "--prompt-file", join(caller, "relative brief.prompt.md"), "--model", "gpt-5.4", "--write"]);
-  assert.equal(result.stderr, `codex progress log: ${log}\n`);
-  assert.equal(readFileSync(log, "utf8"), "companion progress\n");
+  assert.equal(result.stderr, `seat progress log: ${log}\n`);
+  assert.equal(readFileSync(log, "utf8"), "[seat] start provider=codex model=gpt-5.4 effort=high mode=write\ncompanion progress\n[seat] end status=completed exit=0\n");
 });
