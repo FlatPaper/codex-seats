@@ -3,15 +3,15 @@ import type { Register } from 'claude-code'
 
 import type { Seat, SeatStatus } from '../types'
 
-const PANE = 'codex-seats'
-const TITLE = 'Codex seats'
+const PANE = 'model-seats'
+const TITLE = 'Model seats'
 const KEEP = 20
 const TAIL_BYTES = 4096
 
-const seats = atom({ plugin: 'codex-seats', key: 'seats' } as const, [], {
-  shape: 'seats-1',
+const seats = atom({ plugin: 'model-seats', key: 'seats' } as const, [], {
+  shape: 'seats-2',
 })
-const now = atom({ plugin: 'codex-seats', key: 'now' } as const, 0)
+const now = atom({ plugin: 'model-seats', key: 'now' } as const, 0)
 
 function words(command: string): string[] {
   const out: string[] = []
@@ -43,15 +43,15 @@ function logPath(prompt: string): string {
   const slash = prompt.lastIndexOf('/')
   const dot = prompt.lastIndexOf('.')
 
-  return (dot > slash ? prompt.slice(0, dot) : prompt) + '.codex.log'
+  return (dot > slash ? prompt.slice(0, dot) : prompt) + '.seat.log'
 }
 
 export function parseSeat(command: string): Omit<Seat, 'id' | 'task' | 'startedAt' | 'status' | 'last'> | undefined {
   const argv = words(command)
-  const at = argv.findIndex(word => word.endsWith('codex-run.sh'))
+  const at = argv.findIndex(word => word.endsWith('seat-run.mjs'))
   if (at < 0) return undefined
-  const [, model, effort, prompt, ...rest] = argv.slice(at + 1)
-  if (model === undefined || effort === undefined || prompt === undefined) return undefined
+  const [provider, , model, effort, prompt, ...rest] = argv.slice(at + 1)
+  if (provider === undefined || model === undefined || effort === undefined || prompt === undefined) return undefined
   let isReadOnly = false
   let agent: string | undefined
   for (let i = 0; i < rest.length; i++) {
@@ -60,7 +60,8 @@ export function parseSeat(command: string): Omit<Seat, 'id' | 'task' | 'startedA
   }
 
   return {
-    model: model === 'default' ? 'codex default' : model,
+    provider,
+    model,
     effort,
     isReadOnly,
     agent,
@@ -68,13 +69,13 @@ export function parseSeat(command: string): Omit<Seat, 'id' | 'task' | 'startedA
   }
 }
 
-const TURN_END = /^\[codex\] Turn (completed|failed|interrupted)\.$/m
+const SEAT_END = /^\[seat\] end status=(completed|failed) exit=\d+$/gm
 
 function lastLine(text: string): string {
   const lines = text.split('\n').filter(line => line.trim() !== '')
   const line = lines[lines.length - 1] ?? ''
 
-  return line.replace(/^\[codex\] /, '')
+  return line.replace(/^\[seat\] /, '')
 }
 
 function notified(text: string): { id: string; status: string } | undefined {
@@ -129,8 +130,8 @@ function clip(text: string, width: number): string {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
-      name: 'codex-seats',
-      description: 'Show Codex seats in a pane; "clear" drops finished ones',
+      name: 'model-seats',
+      description: 'Show model seats in a pane; "clear" drops finished ones',
     })
     $.clock.every(1500, async () => {
       const list = await read($, seats)
@@ -143,12 +144,11 @@ export const register: Register = on => {
           const offset = Math.max(0, size - TAIL_BYTES)
           const text = await $.fs.read(seat.log, { offset, length: TAIL_BYTES })
           const last = lastLine(text)
-          const turn = TURN_END.exec(text)?.[1] as SeatStatus | undefined
+          const turn = [...text.matchAll(SEAT_END)].pop()?.[1] as SeatStatus | undefined
           if (last !== seat.last || turn !== undefined) {
             changes.set(seat.id, { last, ...(turn ? { status: turn, endedAt: Date.now() } : {}) })
           }
         } catch {
-          // The log appears once codex-run.sh starts writing it.
         }
       }
       if (changes.size > 0) {
@@ -162,15 +162,15 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('command.run', { command: 'codex-seats' }, async ($, e) => {
+  on('command.run', { command: 'model-seats' }, async ($, e) => {
     if (e.args.trim() === 'clear') {
       await update($, seats, all => all.filter(seat => seat.status === 'running'))
 
-      return { text: 'Cleared finished Codex seats.' }
+      return { text: 'Cleared finished model seats.' }
     }
     await $.ui.open({ id: PANE, title: TITLE })
 
-    return { text: 'Codex seats pane opened.' }
+    return { text: 'Model seats pane opened.' }
   })
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
@@ -180,7 +180,7 @@ export const register: Register = on => {
     const seat: Seat = {
       ...parsed,
       id,
-      task: (e.description ?? 'Codex seat').replace(/^Codex:\s*/, ''),
+      task: (e.description ?? 'Model seat').replace(/^[A-Za-z][\w-]*:\s*/, ''),
       startedAt: Date.now(),
       status: 'running',
       last: 'starting…',
@@ -235,14 +235,15 @@ export const register: Register = on => {
         <Text dimColor>
           {running} running · {list.length - running} finished
         </Text>
-        {list.length === 0 && <Text dimColor>No Codex seats yet.</Text>}
+        {list.length === 0 && <Text dimColor>No model seats yet.</Text>}
         {list
           .slice(-room)
           .reverse()
           .map(seat => {
             const isLive = seat.status === 'running'
             const took = elapsed((seat.endedAt ?? at) - seat.startedAt)
-            const tags = [seat.model, seat.effort, seat.isReadOnly ? 'read-only' : 'write', seat.agent]
+            const model = seat.model === 'default' ? `${seat.provider} default` : `${seat.provider}/${seat.model}`
+            const tags = [model, seat.effort, seat.isReadOnly ? 'read-only' : 'write', seat.agent]
               .filter(Boolean)
               .join(' · ')
 

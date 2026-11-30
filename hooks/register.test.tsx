@@ -1,11 +1,11 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 const PANE = {
-  plugin: 'codex-seats',
+  plugin: 'model-seats',
   component: 'Pane',
-  requestId: 'codex-seats',
+  requestId: 'model-seats',
   props: {
-    title: 'Codex seats',
+    title: 'Model seats',
     isFocused: false,
     bodyColumns: 60,
     placement: 'dock',
@@ -15,7 +15,51 @@ const PANE = {
 } as const
 
 const COMMAND =
-  '"/p/skills/codex-seat/scripts/codex-run.sh" /repo gpt-6.1-terra high /s/codex-review.md read-only --agent "/agents/review prompts/reviewer.md"'
+  '"/p/skills/seat/scripts/seat-run.mjs" codex /repo gpt-6.1-terra high /s/codex-review.md read-only --agent "/agents/review prompts/reviewer.md"'
+
+test('the pane displays any provider with its default model', async ($, on) => {
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('tool.call', () => ({
+    result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1' },
+  }))
+  await $.tool.call({
+    tool: 'Bash',
+    command: 'node /p/skills/seat/scripts/seat-run.mjs example /repo default medium /s/brief.md',
+    run_in_background: true,
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /example default/ }))?.text).toBe(
+    '  example default · medium · write',
+  )
+  await ui.unmount()
+})
+
+for (const status of ['completed', 'failed'] as const) {
+  test(`the seat log marks a background seat ${status}`, async ($, on) => {
+    const clock = mock.clock(on)
+    const log = `[seat] start provider=codex model=gpt-6.1-terra effort=high mode=read-only\n[seat] end status=${status} exit=${status === 'completed' ? 0 : 37}\n`
+    let logPath = ''
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('command.register', (_, e) => ({ value: { command: e.name } }))
+    on('ui.open', () => ({ value: { isPlaced: true } }))
+    on('fs.stat', (_, e) => {
+      logPath = e.path
+      return { value: { kind: 'file', size: log.length, mtimeMs: 0, isLink: false } }
+    })
+    on('fs.read', () => ({ value: log }))
+    on('tool.call', () => ({
+      result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1' },
+    }))
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    await $.tool.call({ tool: 'Bash', command: COMMAND, run_in_background: true })
+    await clock.advance(1500)
+    expect(logPath).toBe('/s/codex-review.seat.log')
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('0 running · 1 finished')
+    expect((await ui.find({ type: 'Text', text: new RegExp(`^  ${status}$`) }))?.text).toBe(`  ${status}`)
+    await ui.unmount()
+  })
+}
 
 test('an agent named read-only appears as a writing seat', async ($, on) => {
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -25,18 +69,18 @@ test('an agent named read-only appears as a writing seat', async ($, on) => {
 
   await $.tool.call({
     tool: 'Bash',
-    command: '"/p/skills/codex-seat/scripts/codex-run.sh" /repo gpt-6.1-terra high /s/brief.md --agent read-only',
+    command: '"/p/skills/seat/scripts/seat-run.mjs" codex /repo gpt-6.1-terra high /s/brief.md --agent read-only',
     run_in_background: true,
   })
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /gpt-6.1-terra/ }))?.text).toBe(
-    '  gpt-6.1-terra · high · write · read-only',
+    '  codex/gpt-6.1-terra · high · write · read-only',
   )
   await ui.unmount()
 })
 
-test('a codex-run.sh call becomes a seat, and its notification ends it', async ($, on) => {
+test('a seat-run.mjs call becomes a seat, and its notification ends it', async ($, on) => {
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('prompt.submit', (_, e) => ({ text: e.text }))
   let callId = ''
@@ -49,7 +93,7 @@ test('a codex-run.sh call becomes a seat, and its notification ends it', async (
   await $.tool.call({
     tool: 'Bash',
     command: COMMAND,
-    description: 'Codex: review PR 56',
+    description: 'Model: review PR 56',
     run_in_background: true,
   })
 
@@ -57,7 +101,7 @@ test('a codex-run.sh call becomes a seat, and its notification ends it', async (
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /review PR 56/ }))?.text).toContain('review PR 56')
     expect((await ui.find({ type: 'Text', text: /gpt-6.1-terra/ }))?.text).toBe(
-      '  gpt-6.1-terra · high · read-only · reviewer',
+      '  codex/gpt-6.1-terra · high · read-only · reviewer',
     )
     expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('1 running · 0 finished')
     await ui.unmount()
@@ -72,5 +116,25 @@ test('a codex-run.sh call becomes a seat, and its notification ends it', async (
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('0 running · 1 finished')
   expect((await ui.find({ type: 'Text', text: /^  stopped$/ }))?.text).toBe('  stopped')
+  await ui.unmount()
+})
+
+test('a provider word before the colon is stripped from the seat task', async ($, on) => {
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('tool.call', () => ({
+    result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1' },
+  }))
+  const command = '"/p/skills/seat/scripts/seat-run.mjs" codex /repo gpt-6.1-terra high /s/brief.md'
+
+  await $.tool.call({ tool: 'Bash', command, description: 'Codex: review', run_in_background: true })
+  await $.tool.call({ tool: 'Bash', command, description: 'Gemini: trace', run_in_background: true })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const review = (await ui.find({ type: 'Text', text: /review/ }))?.text ?? ''
+  const trace = (await ui.find({ type: 'Text', text: /trace/ }))?.text ?? ''
+  expect(review).toContain('review')
+  expect(review).not.toContain('Codex:')
+  expect(trace).toContain('trace')
+  expect(trace).not.toContain('Gemini:')
   await ui.unmount()
 })

@@ -1,3 +1,11 @@
 {
-  "extends": "./.claude-plugin/types/tsconfig.json"
+  "extends": "./.claude-plugin/types/tsconfig.json",
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "types": ["claude-code", "claude-code-tools", "claude-code-mcp", "node"],
+    "typeRoots": ["./.claude-plugin/types", "./node_modules/@types"]
+  },
+  "include": ["hooks", "types", "tests", "skills/seat/scripts/**/*.mjs"],
+  "exclude": ["tests/*.mjs"]
 }

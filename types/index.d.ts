@@ -3,6 +3,7 @@ export type SeatStatus = 'running' | 'completed' | 'failed' | 'interrupted' | 's
 export type Seat = {
   id: string
   task: string
+  provider: string
   model: string
   effort: string
   isReadOnly: boolean
@@ -16,6 +17,6 @@ export type Seat = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'codex-seats': { seats: Shaped<Seat[]>; now: number }
+    'model-seats': { seats: Shaped<Seat[]>; now: number }
   }
 }
