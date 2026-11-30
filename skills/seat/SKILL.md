@@ -5,6 +5,8 @@ description: Read before running a model as a subagent seat, choosing a Codex mo
 
 # Run a model seat
 
+The pane also lists Claude Code `Agent` subagents, read from Claude Code's agent list. It shows their model, effort, type, progress, and status.
+
 ## Runner contract
 
 The `model-seats:seat` skill runs providers through Node.js. The available provider is `codex`.

@@ -1,17 +1,43 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { AgentInfo, Register, StateDollar } from 'claude-code'
 
-import type { Seat, SeatStatus } from '../types'
+import type { AgentSeat, PaneState, RunnerSeat, Seat, SeatStatus } from '../types'
 
 const PANE = 'model-seats'
 const TITLE = 'Model seats'
 const KEEP = 20
 const TAIL_BYTES = 4096
 
-const seats = atom({ plugin: 'model-seats', key: 'seats' } as const, [], {
-  shape: 'seats-2',
+const seats = atom({ plugin: 'model-seats', key: 'seats' } as const, { rows: [], dismissed: [] }, {
+  shape: 'seats-4',
 })
 const now = atom({ plugin: 'model-seats', key: 'now' } as const, 0)
+
+async function updatePane($: StateDollar, change: (state: PaneState) => PaneState): Promise<PaneState> {
+  const state = await read($, seats)
+  if (change(state) === state) return state
+
+  return update($, seats, change)
+}
+
+function trimSeats(previous: PaneState, next: PaneState, keep = KEEP): PaneState {
+  let excess = next.rows.length - keep
+  const dismissed = new Set(next.dismissed)
+  const rows = next.rows.filter(seat => {
+    if (seat.status === 'running' || excess <= 0) return true
+    excess--
+    if (seat.kind === 'agent') dismissed.add(seat.agentId)
+
+    return false
+  })
+  const ids = [...dismissed]
+  if (rows.length === previous.rows.length && rows.every((seat, i) => seat === previous.rows[i])
+    && ids.length === previous.dismissed.length && ids.every((id, i) => id === previous.dismissed[i])) {
+    return previous
+  }
+
+  return { rows, dismissed: ids }
+}
 
 function words(command: string): string[] {
   const out: string[] = []
@@ -46,7 +72,7 @@ function logPath(prompt: string): string {
   return (dot > slash ? prompt.slice(0, dot) : prompt) + '.seat.log'
 }
 
-export function parseSeat(command: string): Omit<Seat, 'id' | 'task' | 'startedAt' | 'status' | 'last'> | undefined {
+export function parseSeat(command: string): Omit<RunnerSeat, 'id' | 'task' | 'startedAt' | 'status' | 'last'> | undefined {
   const argv = words(command)
   const at = argv.findIndex(word => word.endsWith('seat-run.mjs'))
   if (at < 0) return undefined
@@ -60,6 +86,7 @@ export function parseSeat(command: string): Omit<Seat, 'id' | 'task' | 'startedA
   }
 
   return {
+    kind: 'seat',
     provider,
     model,
     effort,
@@ -92,13 +119,15 @@ function ended(status: string): SeatStatus {
   return status === 'killed' ? 'stopped' : 'failed'
 }
 
-function endSeat(note: { id: string; status: string }): (all: Seat[]) => Seat[] {
-  return all =>
-    all.map(seat =>
-      seat.id === note.id && seat.status === 'running'
+function endSeat(note: { id: string; status: string }): (state: PaneState) => PaneState {
+  return state => trimSeats(state, {
+    ...state,
+    rows: state.rows.map(seat =>
+      seat.kind === 'seat' && seat.id === note.id && seat.status === 'running'
         ? { ...seat, status: ended(note.status), endedAt: Date.now() }
         : seat,
-    )
+    ),
+  })
 }
 
 function elapsed(ms: number): string {
@@ -134,10 +163,14 @@ export const register: Register = on => {
       description: 'Show model seats in a pane; "clear" drops finished ones',
     })
     $.clock.every(1500, async () => {
-      const list = await read($, seats)
-      const live = list.filter(seat => seat.status === 'running')
-      if (live.length === 0) return
-      const changes = new Map<string, Partial<Seat>>()
+      const { rows: list } = await read($, seats)
+      let agents: AgentInfo[] = []
+      try {
+        agents = await $.agent.list()
+      } catch {
+      }
+      const live = list.filter((seat): seat is RunnerSeat => seat.kind === 'seat' && seat.status === 'running')
+      const changes = new Map<string, Partial<RunnerSeat>>()
       for (const seat of live) {
         try {
           const { size } = await $.fs.stat(seat.log)
@@ -151,12 +184,44 @@ export const register: Register = on => {
         } catch {
         }
       }
-      if (changes.size > 0) {
-        await update($, seats, all =>
-          all.map(seat => (changes.has(seat.id) ? { ...seat, ...changes.get(seat.id) } : seat)),
+      const state = await updatePane($, all => {
+        const dismissed = new Set(all.dismissed)
+        const merged = all.rows.map(seat =>
+          seat.kind === 'seat' && seat.status === 'running' && changes.has(seat.id)
+            ? { ...seat, ...changes.get(seat.id) } : seat,
         )
-      }
-      await update($, now, () => Date.now())
+        for (const agent of agents) {
+          const status: SeatStatus = agent.taskStatus === 'killed' ? 'stopped'
+            : agent.taskStatus === 'completed' || agent.taskStatus === 'failed' ? agent.taskStatus : 'running'
+          if (status === 'running') dismissed.delete(agent.id)
+          else if (dismissed.has(agent.id)) continue
+          const id = `agent:${agent.id}`
+          const index = merged.findIndex(seat => seat.id === id)
+          const previous = merged[index]
+          const seat: AgentSeat = {
+            kind: 'agent',
+            id,
+            agentId: agent.id,
+            subagentType: agent.type,
+            task: agent.description,
+            last: agent.label,
+            model: agent.model,
+            effort: agent.effort === undefined ? undefined : String(agent.effort),
+            status,
+            startedAt: agent.startTime ?? previous?.startedAt ?? Date.now(),
+            endedAt: status === 'running' ? undefined : previous?.endedAt ?? Date.now(),
+          }
+          if (previous?.kind === 'agent' && previous.subagentType === seat.subagentType
+            && previous.task === seat.task && previous.model === seat.model && previous.effort === seat.effort
+            && previous.status === seat.status && previous.startedAt === seat.startedAt
+            && previous.endedAt === seat.endedAt && (status !== 'running' || previous.last === seat.last)) continue
+          if (index < 0) merged.push(seat)
+          else merged[index] = seat
+        }
+
+        return trimSeats(all, { rows: merged, dismissed: [...dismissed] })
+      })
+      if (state.rows.some(seat => seat.status === 'running')) await update($, now, () => Date.now())
     })
 
     return next(e)
@@ -164,7 +229,7 @@ export const register: Register = on => {
 
   on('command.run', { command: 'model-seats' }, async ($, e) => {
     if (e.args.trim() === 'clear') {
-      await update($, seats, all => all.filter(seat => seat.status === 'running'))
+      await updatePane($, state => trimSeats(state, state, 0))
 
       return { text: 'Cleared finished model seats.' }
     }
@@ -185,7 +250,10 @@ export const register: Register = on => {
       status: 'running',
       last: 'starting…',
     }
-    await update($, seats, all => [...all.filter(one => one.id !== id), seat].slice(-KEEP))
+    await updatePane($, state => trimSeats(state, {
+      ...state,
+      rows: [...state.rows.filter(one => one.id !== id), seat],
+    }))
     await update($, now, () => Date.now())
     void $.ui.open({ id: PANE, title: TITLE })
 
@@ -193,11 +261,7 @@ export const register: Register = on => {
     const isBackground = Boolean((ran.result as { backgroundTaskId?: string } | null | undefined)?.backgroundTaskId)
     if (ran.deny !== undefined || ran.isError === true || !isBackground) {
       const status: SeatStatus = ran.deny !== undefined || ran.isError === true ? 'failed' : 'completed'
-      await update($, seats, all =>
-        all.map(one =>
-          one.id === id && one.status === 'running' ? { ...one, status, endedAt: Date.now() } : one,
-        ),
-      )
+      await updatePane($, endSeat({ id, status }))
     }
 
     return ran
@@ -209,7 +273,7 @@ export const register: Register = on => {
       .map(block => (block.type === 'text' ? block.text : ''))
       .join('\n')
     const note = notified(text)
-    if (note !== undefined) await update($, seats, endSeat(note))
+    if (note !== undefined) await updatePane($, endSeat(note))
 
     return stored
   }).catch(($, e, next) => next(e))
@@ -217,14 +281,14 @@ export const register: Register = on => {
   // A plugin above can pass session.append on past this mod, so notices are read here too.
   on('prompt.submit', async ($, e, next) => {
     const note = notified(e.text)
-    if (note !== undefined) await update($, seats, endSeat(note))
+    if (note !== undefined) await updatePane($, endSeat(note))
 
     return next(e)
   }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
-    const list = await read($, seats)
+    const { rows: list } = await read($, seats)
     const at = (await read($, now)) || Date.now()
     const width = Math.max(10, e.props.bodyColumns)
     const room = Math.max(1, Math.floor(((e.viewport?.rows ?? 24) - 2) / 3))
@@ -242,8 +306,12 @@ export const register: Register = on => {
           .map(seat => {
             const isLive = seat.status === 'running'
             const took = elapsed((seat.endedAt ?? at) - seat.startedAt)
-            const model = seat.model === 'default' ? `${seat.provider} default` : `${seat.provider}/${seat.model}`
-            const tags = [model, seat.effort, seat.isReadOnly ? 'read-only' : 'write', seat.agent]
+            const model = seat.kind === 'agent'
+              ? (seat.model ? `claude/${seat.model}` : 'claude')
+              : seat.model === 'default' ? `${seat.provider} default` : `${seat.provider}/${seat.model}`
+            const tags = (seat.kind === 'agent'
+              ? [model, seat.effort, seat.subagentType]
+              : [model, seat.effort, seat.isReadOnly ? 'read-only' : 'write', seat.agent])
               .filter(Boolean)
               .join(' · ')
 
