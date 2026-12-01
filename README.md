@@ -6,6 +6,14 @@ The pane also lists Claude Code `Agent` subagents, read from Claude Code's agent
 
 The pane opens by itself when a seat starts. It keeps up to 20 rows by dropping the oldest finished rows. Running rows stay visible even when there are more than 20.
 
+While seats run, each row shows a yellow dot, the elapsed time, the model, and the latest progress line.
+
+![Seats pane with a Haiku Explore subagent and a Codex seat running](docs/images/pane-running.png)
+
+A finished row shows its outcome: a green check for completed, a red cross for failed.
+
+![Seats pane with two completed rows and one failed Codex seat](docs/images/pane-finished.png)
+
 ## Install
 
 At the prompt of a terminal session:
@@ -30,6 +38,8 @@ claude plugin install model-seats@model-seats
 - `/model-seats clear` drops finished seats from the list.
 
 Cleared or dropped Agent rows stay hidden while finished. An Agent that resumes under the same id returns to the pane. Agent elapsed time uses its recorded start time. The pane polls every 1.5 seconds and refreshes elapsed time while rows are running. Unchanged idle polls do not redraw the pane.
+
+An Agent that leaves Claude Code's agent list without a reported outcome shows as `ended`, with a gray circle.
 
 The pane reads a seat from any Bash call whose command runs `seat-run.mjs <provider> <cwd> <model> <effort> <prompt-file>`. The pane follows the seat's log at `<prompt-file without its extension>.seat.log`. The seat ends when the log contains `[seat] end status=<completed|failed> exit=<code>` or the background task's notification arrives.
 
