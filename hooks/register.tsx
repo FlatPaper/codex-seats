@@ -184,6 +184,7 @@ export const register: Register = on => {
         } catch {
         }
       }
+      let open = false
       const state = await updatePane($, all => {
         const dismissed = new Set(all.dismissed)
         const merged = all.rows.map(seat =>
@@ -215,12 +216,14 @@ export const register: Register = on => {
             && previous.task === seat.task && previous.model === seat.model && previous.effort === seat.effort
             && previous.status === seat.status && previous.startedAt === seat.startedAt
             && previous.endedAt === seat.endedAt && (status !== 'running' || previous.last === seat.last)) continue
+          if (index < 0 && status === 'running') open = true
           if (index < 0) merged.push(seat)
           else merged[index] = seat
         }
 
         return trimSeats(all, { rows: merged, dismissed: [...dismissed] })
       })
+      if (open) void $.ui.open({ id: PANE, title: TITLE })
       if (state.rows.some(seat => seat.status === 'running')) await update($, now, () => Date.now())
     })
 
