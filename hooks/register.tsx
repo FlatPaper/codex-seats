@@ -142,6 +142,7 @@ const GLYPH: Record<SeatStatus, string> = {
   failed: '✗',
   interrupted: '■',
   stopped: '■',
+  ended: '○',
 }
 
 const COLOR: Record<SeatStatus, string> = {
@@ -150,6 +151,7 @@ const COLOR: Record<SeatStatus, string> = {
   failed: 'error',
   interrupted: 'error',
   stopped: 'inactive',
+  ended: 'inactive',
 }
 
 function clip(text: string, width: number): string {
@@ -164,7 +166,7 @@ export const register: Register = on => {
     })
     $.clock.every(1500, async () => {
       const { rows: list } = await read($, seats)
-      let agents: AgentInfo[] = []
+      let agents: AgentInfo[] | undefined
       try {
         agents = await $.agent.list()
       } catch {
@@ -187,11 +189,16 @@ export const register: Register = on => {
       let open = false
       const state = await updatePane($, all => {
         const dismissed = new Set(all.dismissed)
-        const merged = all.rows.map(seat =>
-          seat.kind === 'seat' && seat.status === 'running' && changes.has(seat.id)
-            ? { ...seat, ...changes.get(seat.id) } : seat,
-        )
-        for (const agent of agents) {
+        const agentIds = agents && new Set(agents.map(agent => agent.id))
+        const merged = all.rows.map(seat => {
+          if (seat.kind === 'agent' && seat.status === 'running' && agentIds && !agentIds.has(seat.agentId)) {
+            return { ...seat, status: 'ended' as const, endedAt: Date.now() }
+          }
+
+          return seat.kind === 'seat' && seat.status === 'running' && changes.has(seat.id)
+            ? { ...seat, ...changes.get(seat.id) } : seat
+        })
+        for (const agent of agents ?? []) {
           const status: SeatStatus = agent.taskStatus === 'killed' ? 'stopped'
             : agent.taskStatus === 'completed' || agent.taskStatus === 'failed' ? agent.taskStatus : 'running'
           if (status === 'running') dismissed.delete(agent.id)

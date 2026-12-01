@@ -1,4 +1,4 @@
-export type SeatStatus = 'running' | 'completed' | 'failed' | 'interrupted' | 'stopped'
+export type SeatStatus = 'running' | 'completed' | 'failed' | 'interrupted' | 'stopped' | 'ended'
 
 export type SeatCommon = {
   id: string
