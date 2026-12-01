@@ -159,6 +159,49 @@ const AGENT: AgentInfo = {
   hasRow: true,
 }
 
+test('a new running Agent opens the pane once across ticks', async ($, on) => {
+  const clock = mock.clock(on)
+  let opens = 0
+  let agents: AgentInfo[] = []
+  on('agent.list', () => ({ value: agents }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', (_, e) => {
+    expect(e.id).toBe('model-seats')
+    expect(e.title).toBe('Model seats')
+    opens++
+    return { value: { isPlaced: true } }
+  })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await clock.advance(1500)
+  expect(opens).toBe(0)
+  agents = [{ ...AGENT }, { ...AGENT, id: 'a2' }]
+  await clock.advance(1500)
+  expect(opens).toBe(1)
+  await clock.advance(3000)
+  expect(opens).toBe(1)
+  agents = agents.map(agent => ({ ...agent, label: 'Updated progress' }))
+  await clock.advance(1500)
+  expect(opens).toBe(1)
+})
+
+test('a finished Agent first seen by polling does not open the pane', async ($, on) => {
+  const clock = mock.clock(on)
+  let opens = 0
+  on('agent.list', () => ({ value: [{ ...AGENT, taskStatus: 'completed' }] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => {
+    opens++
+    return { value: { isPlaced: true } }
+  })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await clock.advance(1500)
+  expect(opens).toBe(0)
+  await clock.advance(3000)
+  expect(opens).toBe(0)
+})
+
 test('polling keeps a running seat and removes the oldest finished Agent rows', async ($, on) => {
   const clock = mock.clock(on)
   const agents = Array.from({ length: 25 }, (_, i) => ({
@@ -235,6 +278,7 @@ for (const taskStatus of ['pending', 'running', 'paused', 'completed', 'failed',
     on('agent.list', () => ({ value: [agent] }))
     on('session.start', (_, e) => ({ cwd: e.cwd }))
     on('command.register', (_, e) => ({ value: { command: e.name } }))
+    on('ui.open', () => ({ value: { isPlaced: true } }))
     await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
     await clock.advance(1500)
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -266,6 +310,7 @@ for (const effort of [undefined, 0] as const) {
     on('agent.list', () => ({ value: [{ ...AGENT, model: undefined, effort }] }))
     on('session.start', (_, e) => ({ cwd: e.cwd }))
     on('command.register', (_, e) => ({ value: { command: e.name } }))
+    on('ui.open', () => ({ value: { isPlaced: true } }))
     await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
     await clock.advance(1500)
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -331,6 +376,7 @@ test('clear overlapping an Agent completion keeps the row dismissed', async ($, 
   on('agent.list', () => ({ value: [agent, { ...AGENT, id: 'finished', taskStatus: 'completed' }] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
   on('state.set', { plugin: 'model-seats' }, async (_, e, next) => {
     if (pauseClear && e.key !== 'now') {
       pauseClear = false
@@ -369,6 +415,7 @@ test('a cleared or trimmed Agent returns when the same id resumes', async ($, on
   on('agent.list', () => ({ value: [agent, ...trimmed] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   await clock.advance(1500)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -413,6 +460,7 @@ test('Agent elapsed time uses startTime and clears endedAt on resume', async ($,
   on('agent.list', () => ({ value: [agent] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   await clock.advance(1500)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -439,6 +487,7 @@ test('unchanged idle ticks do not redraw the pane or write its state', async ($,
   on('agent.list', () => ({ value: agents }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
   on('state.get', { plugin: 'model-seats', key: 'now' }, (_, e, next) => {
     renders++
     return next(e)
