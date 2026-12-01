@@ -304,6 +304,33 @@ for (const taskStatus of ['pending', 'running', 'paused', 'completed', 'failed',
   })
 }
 
+test('an Agent missing from the next poll is ended with an end time', async ($, on) => {
+  const clock = mock.clock(on)
+  let agents: AgentInfo[] = [{ ...AGENT }]
+  let stored: PaneState | undefined
+  on('state.set', { plugin: 'model-seats', key: 'seats' }, (_, e, next) => {
+    stored = e.value.value
+    return next(e)
+  })
+  on('agent.list', () => ({ value: agents }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await clock.advance(1500)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('1 running · 0 finished')
+  agents = []
+  await clock.advance(1500)
+  expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('0 running · 1 finished')
+  expect((await ui.find({ type: 'Text', text: /^  ended$/ }))?.text).toBe('  ended')
+  const endedAt = stored?.rows.find(seat => seat.id === 'agent:a1')?.endedAt
+  expect(endedAt).toBeDefined()
+  await clock.advance(1500)
+  expect(stored?.rows.find(seat => seat.id === 'agent:a1')?.endedAt).toBe(endedAt)
+  await ui.unmount()
+})
+
 for (const effort of [undefined, 0] as const) {
   test(`an Agent without a model displays effort ${effort}`, async ($, on) => {
     const clock = mock.clock(on)
@@ -348,7 +375,11 @@ test('clear removes finished Agent and runner rows without restoring cleared Age
 
 test('a throwing Agent list leaves runner log polling working', async ($, on) => {
   const clock = mock.clock(on)
-  on('agent.list', () => { throw new Error('Agent list unavailable') })
+  let unavailable = false
+  on('agent.list', () => {
+    if (unavailable) throw new Error('Agent list unavailable')
+    return { value: [{ ...AGENT }] }
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -357,10 +388,15 @@ test('a throwing Agent list leaves runner log polling working', async ($, on) =>
   on('fs.stat', () => ({ value: { kind: 'file', size: log.length, mtimeMs: 0, isLink: false } }))
   on('fs.read', () => ({ value: log }))
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await clock.advance(1500)
+  unavailable = true
   await $.tool.call({ tool: 'Bash', command: COMMAND, run_in_background: true })
   await clock.advance(1500)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('0 running · 1 finished')
+  expect((await ui.find({ type: 'Text', text: /running ·/ }))?.text).toBe('1 running · 1 finished')
+  expect((await ui.find({ type: 'Text', text: /^  Checking lifecycle handling$/ }))?.text).toBe(
+    '  Checking lifecycle handling',
+  )
   expect((await ui.find({ type: 'Text', text: /^  completed$/ }))?.text).toBe('  completed')
   await ui.unmount()
 })
